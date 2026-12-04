@@ -93,14 +93,20 @@ jobs:
           path: reports/
 
   # Safari builds through Xcode, so this lane needs macOS. It converts and
-  # builds every sample for Safari and opens no browser. A failing build fails
-  # the call.
-  safari:
+  # builds every sample for Safari and opens no browser. One runner took 95
+  # minutes, so the samples are dealt across four. A failing build fails the
+  # call through the `safari` job below.
+  safari-shard:
     if: ${{ inputs.safari == true }}
+    name: safari (${{ matrix.shard }}/4)
     runs-on: macos-latest
-    # The first full run took 73 minutes, so the limit leaves room for a
-    # slow runner without letting a hung build hold a release for hours.
-    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    # A quarter of the samples builds in about 25 minutes, so the limit
+    # leaves room for a slow runner without holding a release for hours.
+    timeout-minutes: 60
     env:
       EXTENSION_TAG: ${{ inputs.cli-version }}
       QA_CONCURRENCY: '4'
@@ -116,7 +122,9 @@ jobs:
       - run: node scripts/assert-runtime-supported.mjs
       - run: node scripts/vendor.mjs --check
       - run: node scripts/discover.mjs --vendored
-      - run: node scripts/run-matrix.mjs --tier all --install --browsers safari
+      # Every sample is in exactly one shard, or the lane stops here.
+      - run: node scripts/check-shards.mjs --total 4 --tier all --install --browsers safari
+      - run: node scripts/run-matrix.mjs --tier all --install --browsers safari --shard ${{ matrix.shard }}/4
       # The Safari baseline holds four browsers, and this lane builds one, so
       # it reports health with no baseline. Any failing build fails the lane.
       - name: Report
@@ -127,5 +135,19 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: corpus-gate-safari-${{ inputs.cli-version }}
+          name: corpus-gate-safari-${{ inputs.cli-version }}-${{ matrix.shard }}
           path: reports/
+
+  # One verdict for the four shards, under the name callers already read.
+  safari:
+    if: ${{ always() && inputs.safari == true }}
+    needs: safari-shard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every Safari shard passed
+        env:
+          SHARDS: ${{ needs.safari-shard.result }}
+        run: |
+          echo "Safari shards: $SHARDS"
+          test "$SHARDS" = "success"
