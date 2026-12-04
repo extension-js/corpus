@@ -21,11 +21,14 @@
 //
 // Flags: --browsers a,b  --source id  --tier raw|install|all  --install
 //        --runtime  --concurrency n  --limit n
+//        --shard i/N  build the i-th of N parts of the selection
+//        --list       print the selected sample ids and build nothing
 import {spawn} from 'node:child_process'
 import os from 'node:os'
 import {ROOT, REPORTS_DIR, readJson, writeJson, pool, execAsync, exec, ensureDir, loadSkips, fs, path} from './lib/util.mjs'
 import {resolveCli, cliArgs} from './lib/cli.mjs'
 import {checkManifestAssets} from './lib/integrity.mjs'
+import {parseShard, takeShard} from './lib/shard.mjs'
 import {readBuildSummary, withoutSamplePaths, warningReportLines} from './lib/summary.mjs'
 
 const argv = process.argv.slice(2)
@@ -43,6 +46,7 @@ const TIER = flag('tier', 'raw') // raw | install | all
 const DO_INSTALL = has('install') || TIER === 'install'
 const CONCURRENCY = Number(flag('concurrency', process.env.QA_CONCURRENCY || 4))
 const LIMIT = Number(flag('limit', 0))
+const SHARD = flag('shard', null)
 const BUILD_TIMEOUT = Number(process.env.QA_BUILD_TIMEOUT_MS || 180_000)
 const INSTALL_TIMEOUT = Number(process.env.QA_INSTALL_TIMEOUT_MS || 300_000)
 const DEV_TIMEOUT = Number(process.env.QA_DEV_TIMEOUT_MS || 60_000)
@@ -251,9 +255,7 @@ let RUNTIME_SET = new Set()
 const SKIPS = loadSkips()
 
 async function main() {
-  fs.rmSync(WORK, {recursive: true, force: true})
-  ensureDir(WORK)
-  const cli = resolveCli()
+  const shard = SHARD ? parseShard(SHARD) : null
   // --only bypasses the tier filter so a confirm re-run can target any id directly.
   const onlySet = ONLY_IDS ? new Set(ONLY_IDS.split(',').map((s) => s.trim())) : null
   let work = readJson(path.join(REPORTS_DIR, 'samples.json')).samples.filter(
@@ -264,10 +266,20 @@ async function main() {
   // platform — filesystem readdir order differs between macOS and Linux otherwise.
   work.sort((a, b) => a.id.localeCompare(b.id))
   if (LIMIT > 0) work = work.slice(0, LIMIT)
+  // The split comes last, so every shard cuts the same list.
+  const selected = work.length
+  work = takeShard(work, shard)
+  if (has('list')) {
+    for (const sample of work) console.log(sample.id)
+    return
+  }
+  fs.rmSync(WORK, {recursive: true, force: true})
+  ensureDir(WORK)
+  const cli = resolveCli()
   RUNTIME_SET = new Set(has('runtime') ? readJson(path.join(ROOT, 'runtime.json'), {samples: []}).samples : [])
 
   const effectiveBrowsers = BROWSERS.filter((b) => b !== 'safari' || IS_MAC)
-  console.log(`CLI: ${cli.label}  |  tier=${TIER}  install=${DO_INSTALL}  |  ${work.length} samples × [${BROWSERS.join(', ')}]${!IS_MAC && BROWSERS.includes('safari') ? ' (safari→skip)' : ''}  |  concurrency ${CONCURRENCY}`)
+  console.log(`CLI: ${cli.label}  |  tier=${TIER}  install=${DO_INSTALL}  |  ${work.length} samples × [${BROWSERS.join(', ')}]${!IS_MAC && BROWSERS.includes('safari') ? ' (safari→skip)' : ''}  |  concurrency ${CONCURRENCY}${shard ? `  |  shard ${shard.index}/${shard.total} of ${selected}` : ''}`)
   prewarm(cli)
 
   let done = 0
@@ -294,6 +306,7 @@ async function main() {
     platform: os.platform(),
     tier: TIER,
     browsers: BROWSERS,
+    ...(shard ? {shard: `${shard.index}/${shard.total}`} : {}),
     integrity: CHECK_INTEGRITY, // recorded so report.mjs can fingerprint scoring criteria
     totals: summarize(results, effectiveBrowsers),
     results
@@ -325,4 +338,7 @@ function summarize(results, browsers) {
   return t
 }
 
-main()
+main().catch((error) => {
+  console.error(error.message || error)
+  process.exit(1)
+})
